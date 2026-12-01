@@ -151,6 +151,18 @@ class AppTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("2 calls", items[5])
             self.assertIn("body of a", self.prompts[1])
 
+    async def test_a_tool_call_is_shown_as_the_file_request_it_is_taken_for(self):
+        write("a.py", "body of a\n")
+        self.answers = ["Let me look.\n\n<tool_call>\n<function=read>\n<parameter=file>\na.py\n</parameter>\n"
+                        "</function>\n</tool_call>", "It prints a body."]
+        async with self.app.run_test() as pilot:
+            await self.submit(pilot, "zzz what is in there")
+            await self.until(pilot, lambda: not self.app.busy)
+            items = self.items()
+            self.assertEqual(items[2], "Let me look.\n\nNEED: a.py")
+            self.assertEqual(items[4], "It prints a body.")
+            self.assertIn("body of a", self.prompts[1])
+
     async def test_a_phrase_shows_above_the_input_while_working(self):
         self.answers = ["A long answer that never ends"]
         self.hold = threading.Event()

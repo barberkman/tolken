@@ -224,6 +224,34 @@ class Project(InTempDir):
         folder = os.path.basename(os.getcwd())  # a name the prompt shows as "Project folder:"
         self.assertEqual(tolken.requested(f"NEED: {folder}/main.py"), [["main.py", 1, None]])
 
+    def test_requested_files_with_a_star(self):
+        for path in ("main.py", "src/cart.cpp", "src/cart.h", "src/[id].h", "docs/a.md"):
+            write(path, "x\n")
+        self.assertEqual(tolken.requested("NEED: src/c*.h main.py"), [["src/cart.h", 1, None], ["main.py", 1, None]])
+        self.assertEqual(tolken.requested("NEED: *.cpp"), [["src/cart.cpp", 1, None]])
+        self.assertEqual(tolken.requested("NEED: [id]*"), [["src/[id].h", 1, None]])  # only the * is special
+        self.assertEqual(tolken.requested("NEED: *.txt c*.h:2-3"), [["src/cart.h", 2, 3]])
+
+    def test_tool_calls_that_end_an_answer_are_spelled_as_file_requests(self):
+        def call(function, **parameters):
+            given = "".join(f"<parameter={name}>\n{value}\n</parameter>\n" for name, value in parameters.items())
+            return f"<tool_call>\n<function={function}\n{given}</function>\n</tool_call>"
+
+        for made, line in ((call("read>", file="src/a.h"), "NEED: src/a.h"),
+                           (call("Read>", file_path="src/a.h"), "NEED: src/a.h"),
+                           (call("edit>", file="src/a.h"), "NEED: src/a.h"),
+                           (call("ls -la src/ docs/"), "NEED: src/ docs/"),
+                           (call("cat src/*.h main.py"), "NEED: src/*.h main.py"),
+                           (call("NEED: src/a.h main.py"), "NEED: src/a.h main.py"),
+                           (call("write>", file="a.py", content="one\ntwo"), "NEED: a.py"),  # not its lines
+                           (call("pwd>"), "")):
+            self.assertEqual(tolken.spelled(f"Let me look.\n\n{made}\n"), f"Let me look.\n\n{line}\n", made)
+        self.assertEqual(tolken.spelled(call("read>", file="a.py") + "\n" + call("read>", file="b.py")),
+                         "NEED: a.py\nNEED: b.py")
+        for other in ("It is written so:\n```\n" + call("read>", file="a.py") + "\n```\nDONE",  # shown, not made
+                      "NEED: a.py", "<tool_call>\n<function=read>\n<parameter=file>\na.py"):  # the last: cut off
+            self.assertEqual(tolken.spelled(other), other)
+
     def test_within_drops_from_the_front(self):
         write("a.txt", "a" * 100 + "\n")
         write("b.txt", "b\n")
@@ -1249,6 +1277,35 @@ class Rounds(InTempDir):
         self.assertEqual(len(calls), 3)
         self.assertEqual(self.sent[2], "What happened after your last answer:\n"
                                        "there is no file to show for: missing.py\n\nzzz question")
+
+    READ = "<tool_call>\n<function={0}>\n<parameter=file>\n{1}\n</parameter>\n</function>\n</tool_call>"
+
+    def test_a_tool_call_for_files_brings_them_and_stands_as_a_request(self):
+        write("src/a.h", "body of a\n")
+        write("src/b.h", "body of b\n")
+        answer = "Let me look.\n\n" + self.READ.format("read", "src/a.h") + "\n" + self.READ.format("read", "src/b.h")
+        calls = self.run_main([answer, "done"])
+        self.assertEqual(len(calls), 2)
+        self.assertIn("body of a", calls[1])
+        self.assertIn("body of b", calls[1])
+        self.assertTrue(self.sent[1].endswith("zzz question"), self.sent[1])  # asked again, with the files
+        self.assertEqual(self.prompts[1][-2], {"role": "assistant",  # what the model sees of its answer
+                                               "content": "Let me look.\n\nNEED: src/a.h\nNEED: src/b.h"})
+
+    def test_a_tool_call_that_brings_nothing_is_told_there_are_no_tools_once_and_then_stops(self):
+        write("a.py", "x\n")
+        edit = "Now the edits.\n\n" + self.READ.format("edit", "a.py")  # as the model made them: without the change
+        calls = self.run_main(["NEED: a.py", edit, edit, "ok"], inputs=["zzz question", "zzz more"])
+        self.assertEqual(len(calls), 4)  # the third answer ends the first message
+        told = ("What happened after your last answer:\n" + tolken.unmet("NEED: a.py", ["a.py"], [["a.py", 1, None]])[0]
+                + "\n" + tolken.NO_TOOLS)
+        self.assertEqual(self.sent[2:], [told + "\n\nzzz question", told + "\n\nzzz more"])
+        self.assertFalse([message for message in self.prompts[3] if "<tool_call>" in message["content"]])
+
+    def test_a_tool_call_that_names_nothing_is_told_there_are_no_tools(self):
+        calls = self.run_main(["<tool_call>\n<function=pwd>\n</function>\n</tool_call>", "ok"])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.sent[1], "What happened after your last answer:\n" + tolken.NO_TOOLS + "\n\nzzz question")
 
     def test_the_call_that_fills_the_window_is_the_last(self):
         write("big.py", "\n".join(f"line{i}" for i in range(1, 1001)) + "\n")

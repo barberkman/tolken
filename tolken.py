@@ -59,7 +59,12 @@ project files it #includes, while they fit. Without a pin, the words of the
 question are searched in the current directory and the best-matching snippets
 are sent. If the model needs other files it replies "NEED: path ...", and
 tolken loads them and asks again, for as long as the files fit beside the code
-already loaded. Loaded code stays until /clear.
+already loaded. A * in a path stands for any characters. Loaded code stays
+until /clear. A model trained to call tools may end its answer with tool
+calls (<tool_call> ... </tool_call>) although it has no tools: each is taken
+for a NEED: line for the files it names, and stands as that line in the
+conversation from then on. When that brings no file, the model is told that it
+has no tools and how to read and change files, and asked again.
 
 Each call continues the conversation of the call before: the new message holds
 only the code it does not have yet (of a file it has an older copy of, only the
@@ -232,6 +237,15 @@ CONTINUE = re.compile(r"^[>*_`#-]*CONTINUE[*_`.!]*[ \t\r]*$", re.M | re.I)
 # The task is finished; in capitals only, so that "Done with a.py, now b.py" does not end it.
 DONE = re.compile(r"^[>*_`#-]*DONE\b", re.M)
 RUN_LINE = re.compile(r"^RUN:(.*)$", re.M)  # a command the model wants to run
+NEED = re.compile(r"^NEED:(.*)$", re.M)  # files the model wants to see
+# The tool calls that end an answer, in the form many models are trained on, and one of them: the line of
+# its function, then its parameters. PARAMETER is one whose value is a single line, such as a path.
+CALLS = re.compile(r"(?:<tool_call>(?:(?!<tool_call>).)*?</tool_call>\s*)+\Z", re.S)
+TOOL_CALL = re.compile(r"<tool_call>\s*<function=([^\n]*)(.*?)</tool_call>", re.S)
+PARAMETER = re.compile(r"<parameter=[^\n]*\n([^\n]*)\n</parameter>")
+NO_TOOLS = ("you have no tools, so the tool call in your answer did nothing. To change a file, write a FILE: line "
+            "and a block of <<<<<<< SEARCH, ======= and >>>>>>> REPLACE lines; to read files, the line "
+            "NEED: path/one path/two. Write them as plain text.")
 SHELL = re.compile(r"\|\||&&|[|;<>`&^%]")  # what only a shell understands; a .cmd or .bat file runs in cmd.exe
 
 
@@ -1062,16 +1076,18 @@ def requested(answer, files=None):
     """Context entries for the project files named on NEED: lines of an answer, in the order named.
 
     A name may end in :START-END. A directory stands for the files in it; a bare
-    file name matches anywhere in the project. files are the project's readable files,
-    when they have been listed already.
+    file name matches anywhere in the project; a * stands for any characters. files
+    are the project's readable files, when they have been listed already.
     """
     names = asked(answer)
     project, entries = ((readable_files() if files is None else files) if names else []), []
     for name in names:
         name, start, end = split_range(name)
         name = local(norm(name)).lower()
+        star = "*" in name and re.compile("(?:.*/)?" + re.escape(name).replace(r"\*", ".*"))
         for path in project:
-            if ("/" + path.lower()).endswith("/" + name) or path.lower().startswith(name + "/"):
+            if (star.fullmatch(path.lower()) if star else
+                    ("/" + path.lower()).endswith("/" + name) or path.lower().startswith(name + "/")):
                 if [path, start, end] not in entries:
                     entries.append([path, start, end])
     return entries
@@ -1079,7 +1095,7 @@ def requested(answer, files=None):
 
 def asked(answer):
     """The names on the NEED: lines of an answer, without the marks around them."""
-    names = " ".join(re.findall(r"^NEED:(.*)$", answer, re.M)).split()
+    names = " ".join(NEED.findall(answer)).split()
     return [name.strip("`'\",") for name in names if name.strip("`'\",")]
 
 
@@ -1091,6 +1107,22 @@ def unmet(answer, files, shown):
     return ([f"not sent again, because the latest copy above (with the changed parts shown after it) is as "
              f"the file is now: {', '.join(have)}"] * bool(have)
             + [f"there is no file to show for: {', '.join(none)}"] * bool(none))
+
+
+def spelled(answer):
+    """An answer with the tool calls that end it written as the NEED: lines they stand for.
+
+    The model has no tools, and what it calls one for is nearly always files to read. A call names the
+    words after its function's name ("<function=cat a.py b.py") and those of each parameter whose value
+    is one line, less the options ("-la"); a call that names nothing is taken out. A model shown its
+    answer in this form goes on in it; shown its own tool calls, it makes more of them.
+    """
+    def line(call):
+        names = call[1].rstrip("> \t").split()[1:] + " ".join(PARAMETER.findall(call[2])).split()
+        names = [name for name in names if not name.startswith("-")]
+        return "NEED: " + " ".join(names) if names else ""
+
+    return CALLS.sub(lambda calls: TOOL_CALL.sub(line, calls[0]), answer)
 
 
 def local(path):
@@ -1804,6 +1836,8 @@ class Session:
                           messages=[{**message, "images": len(message["images"])} if "images" in message else message
                                     for message in added],
                           thinking=self.thinking, answer=answer, cut=self.cut)
+                plain = spelled(answer)  # its tool calls as NEED: lines, in the conversation too
+                called, answer = plain != answer, plain
                 self.log = messages + [{"role": "assistant", "content": answer}]
                 self.untold = []  # the prompt told it
             except urllib.error.HTTPError as error:
@@ -1847,7 +1881,8 @@ class Session:
             if changed:
                 files = readable_files()  # with the files it created or deleted
             wanted = self.visible([entry for entry in requested(said, files) if entry not in self.ctx])
-            why = [] if wanted else unmet(said, files, self.ctx)  # why the files it asked for are not coming
+            # Why the files it asked for are not coming, and that the tool it called for them did nothing.
+            why = [] if wanted else unmet(said, files, self.ctx) + [NO_TOOLS] * called
             if why:  # told in the next call, or with the next message when this was the last call
                 for text in why:
                     ui.note(text, "warn")
@@ -1890,7 +1925,7 @@ class Session:
         if self.stopped:
             ui.note("cancelled")
             return
-        wants = re.search(r"^NEED:", prose(answer), re.M)
+        wants = NEED.search(prose(answer))
         if wants:
             ui.note("the model still wants files; pin the part it needs with @file:START-END, "
                     "or reply to let it try again")

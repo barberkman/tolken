@@ -691,7 +691,9 @@ class TolkenApp(App):
         """Close the answer being streamed; text that streams after this starts a new item."""
         self.flush()
         if self.answer is not None:
-            self.shown, self.shown_text = self.answer, self.answer_text
+            self.shown, self.shown_text = self.answer, tolken.spelled(self.answer_text)
+            if self.shown_text != self.answer_text:  # tool calls: shown as the NEED: lines they were taken for
+                self.shown.show(displayed(self.shown_text.strip()))
         self.answer, self.answer_text = None, ""
         self.thought, self.thought_text, self.doubts = None, "", 0
         if self.heckle:
