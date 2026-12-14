@@ -116,6 +116,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -147,6 +148,7 @@ INSTRUCTIONS = ("After your changes, before ending with DONE, run RUN: build.cmd
                 " Commit only when the user asks: write RUN: git add followed by the files, then RUN: git commit -m \"message\", with the message on one line, in double quotes, and without % & ; or backquotes.")
 SUGGEST = "model"       # the next message offered in the empty input: False, "rules", or "model" (which asks the model too)
 RUN_TIMEOUT = 120       # seconds a command may run before it is stopped
+RUN_DRAIN = 2           # seconds its output is still read after it has ended; a process it left running may hold it open
 RUN_CHARS = 3000        # characters of a command's output the model gets, per 8,192 tokens of window
 SEARCH_TOKENS = 4000    # at most this much automatically found code per question, however large the window
 MARGIN = 200            # allowance for chat-template tokens
@@ -1426,10 +1428,38 @@ def isolate_commands():
         ctypes.windll.kernel32.SetDllDirectoryW(None)
 
 
+if os.name == "nt":  # for the job objects commands run in
+    import ctypes
+    from ctypes import wintypes
+    KERNEL32 = ctypes.WinDLL("kernel32")
+    KERNEL32.CreateJobObjectW.restype = wintypes.HANDLE
+    KERNEL32.CreateJobObjectW.argtypes = wintypes.LPVOID, wintypes.LPCWSTR
+    KERNEL32.AssignProcessToJobObject.argtypes = wintypes.HANDLE, wintypes.HANDLE
+    KERNEL32.TerminateJobObject.argtypes = wintypes.HANDLE, wintypes.UINT
+    KERNEL32.CloseHandle.argtypes = wintypes.HANDLE,
+
+
+def contain(process):
+    """On Windows, a job object holding the command process and every process it starts; None elsewhere or failing.
+
+    kill_tree() ends them all through it, even those whose parent has ended or that start while
+    it kills: taskkill /T finds neither, and a compiler a build had just started kept its output open.
+    """
+    if os.name != "nt":
+        return None
+    job = KERNEL32.CreateJobObjectW(None, None)
+    if job and not KERNEL32.AssignProcessToJobObject(job, int(process._handle)):
+        KERNEL32.CloseHandle(job)
+        job = None
+    return job
+
+
 def kill_tree(process):
     """End a command and the processes it started, which would otherwise hold its output open."""
     try:
-        if os.name == "nt":  # while the command still runs: the processes it started are found through it
+        if process.job:
+            KERNEL32.TerminateJobObject(process.job, 1)
+        elif os.name == "nt":  # while the command still runs: the processes it started are found through it
             subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], stdin=subprocess.DEVNULL,
                            capture_output=True)
         else:
@@ -1444,7 +1474,8 @@ def run_command(command, session=None):
 
     The exit code is None when it was stopped after RUN_TIMEOUT seconds. The process is
     kept on the session while it runs, so that Session.cancel() can end it. Raises OSError
-    when the command cannot start (no such program, or broken quotes).
+    when the command cannot start (no such program, or broken quotes). Once it has ended, its
+    output is read for RUN_DRAIN seconds at most: a process it left running may hold it open.
     """
     started = time.monotonic()
     try:  # on Windows the program itself splits its command line, as it would in a terminal
@@ -1453,22 +1484,34 @@ def run_command(command, session=None):
                                    start_new_session=os.name != "nt")  # a group of its own, for kill_tree()
     except ValueError as error:
         raise OSError(error) from error
+    process.job = contain(process)
     if session:
         session.process = process
+    out = []
+
+    def read():
+        with process.stdout:
+            for piece in iter(lambda: process.stdout.read1(65536), b""):
+                out.append(piece)
+
+    reader = threading.Thread(target=read, daemon=True)  # left blocked when a process left running holds the output
+    reader.start()
     try:
-        out, _ = process.communicate(timeout=RUN_TIMEOUT)
-        code = process.returncode
-    except subprocess.TimeoutExpired:
-        kill_tree(process)
-        out, _ = process.communicate()
-        code = None
+        while (code := process.poll()) is None and time.monotonic() - started < RUN_TIMEOUT:
+            time.sleep(0.05)
+        if code is None:
+            kill_tree(process)
+        reader.join(RUN_DRAIN)
     except KeyboardInterrupt:  # Ctrl+C at the plain prompt
         kill_tree(process)
         raise
     finally:
         if session:
             session.process = None
-    return code, time.monotonic() - started, out.decode("utf-8", "replace")
+        job, process.job = process.job, None  # a cancel() from now on finds no job to end
+        if job:
+            KERNEL32.CloseHandle(job)  # the processes it still holds go on running
+    return code, time.monotonic() - started, b"".join(out).decode("utf-8", "replace")
 
 
 def clip(text, budget):

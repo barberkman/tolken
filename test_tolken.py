@@ -873,10 +873,38 @@ class Commands(InTempDir):
         self.assertIsNone(code)
         self.assertLess(seconds, 10)
 
+    def test_a_command_is_stopped_with_the_processes_left_without_a_parent(self):
+        # The middle one starts the last and ends, so taskkill /T cannot find the last one through it; the last
+        # holds the output open. A build was left so with a compiler it started while it was being stopped.
+        write("first.py", "import subprocess, sys, time\n"
+                          "subprocess.Popen([sys.executable, 'middle.py'], stdout=sys.stdout)\ntime.sleep(30)\n")
+        write("middle.py", "import subprocess, sys\nsubprocess.Popen([sys.executable, 'last.py'], stdout=sys.stdout)\n")
+        write("last.py", "import time\ntime.sleep(2)\nopen('alive.txt', 'w').close()\ntime.sleep(30)\n")
+        started = time.monotonic()
+        with mock.patch.object(tolken, "RUN_TIMEOUT", 1.5):
+            code, seconds, _ = tolken.run_command("python first.py")
+        self.assertIsNone(code)
+        self.assertLess(seconds, 10)
+        time.sleep(max(0.0, started + 4 - time.monotonic()))  # past when the last one, still running, would write
+        self.assertFalse(os.path.exists("alive.txt"))
+
+    def test_a_process_the_command_left_running_does_not_keep_it_waiting(self):
+        # It holds the output open after the command has ended, as mspdbsrv and MSBuild's nodes do after a build.
+        write("left.py", "import subprocess, sys\n"
+                         "print(subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'], "
+                         "stdout=sys.stdout).pid)\n")
+        code, seconds, output = tolken.run_command("python left.py")
+        self.addCleanup(subprocess.run, ["taskkill", "/F", "/PID", output.strip()] if os.name == "nt"
+                        else ["kill", output.strip()], capture_output=True)  # it holds the test's folder
+        self.assertEqual(code, 0)
+        self.assertLess(seconds, 10)
+
     def test_ctrl_c_ends_a_running_command(self):
-        process = mock.Mock()
-        process.communicate.side_effect = KeyboardInterrupt
+        process = mock.MagicMock(job=None)
+        process.poll.side_effect = KeyboardInterrupt
+        process.stdout.read1.return_value = b""
         with mock.patch.object(tolken.subprocess, "Popen", return_value=process), \
+                mock.patch.object(tolken, "contain", return_value=None), \
                 mock.patch.object(tolken, "kill_tree") as killed:
             with self.assertRaises(KeyboardInterrupt):
                 tolken.run_command("python x.py")
