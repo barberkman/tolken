@@ -248,6 +248,10 @@ PARAMETER = re.compile(r"<parameter=[^\n]*\n([^\n]*)\n</parameter>")
 NO_TOOLS = ("you have no tools, so the tool call in your answer did nothing. To change a file, write a FILE: line "
             "and a block of <<<<<<< SEARCH, ======= and >>>>>>> REPLACE lines; to read files, the line "
             "NEED: path/one path/two. Write them as plain text.")
+FULL = ("the context window is full: the files you asked for are shown above as far as they fit, some cut to their "
+        "first lines, in place of older ones. Files you ask for next will take the place of these in turn, so "
+        "answer the question or make the changes from what is shown when you can, and ask only for what you "
+        "still need.")
 SHELL = re.compile(r"\|\||&&|[|;<>`&^%]")  # what only a shell understands; a .cmd or .bat file runs in cmd.exe
 
 
@@ -1777,7 +1781,8 @@ class Session:
         changes without ending with DONE, ends with CONTINUE, an edit could not be
         applied, its answer was cut off, or the user said what to do instead of a
         change or command. It stops when the user just says no to one, the window
-        is full and an answer changed nothing, two answers in a row neither changed
+        is full and an answer neither changed a file nor asked for one that is not
+        shown, two answers in a row neither changed
         a file nor brought in a new one, or after MAX_CALLS calls.
 
         Each call continues the conversation of the call before while it fits the
@@ -1925,7 +1930,7 @@ class Session:
                 files = readable_files()  # with the files it created or deleted
             wanted = self.visible([entry for entry in requested(said, files) if entry not in self.ctx])
             # Why the files it asked for are not coming, and that the tool it called for them did nothing.
-            why = [] if wanted else unmet(said, files, self.ctx) + [NO_TOOLS] * called
+            why = unmet(said, files, self.ctx) + [NO_TOOLS] * (called and not wanted)
             if why:  # told in the next call, or with the next message when this was the last call
                 for text in why:
                     ui.note(text, "warn")
@@ -1934,8 +1939,8 @@ class Session:
                 self.untold = report
             more = CONTINUE.search(said) or bool(changed) and not DONE.search(said)
             idle = 0 if changed or wanted or comment else idle + 1
-            crowded = full or shown != before  # the window is full: going on is worth it only while files change
-            if call == MAX_CALLS or not comment and (declined or crowded and not changed or idle == 2
+            crowded = full or shown != before  # the window is full: going on is worth it only while files change or come
+            if call == MAX_CALLS or not comment and (declined or crowded and not (changed or wanted) or idle == 2
                                                      or not (wanted or more or problems or ran or why)):
                 break  # the user stepped in, nothing is happening, it has gone on long enough, or the model is done
             if changed or problems or more or ran or comment:
@@ -1952,8 +1957,12 @@ class Session:
             elif why:
                 prompt = after(why)
             if wanted and chars(self.ctx) + chars(wanted) > budget:
-                # No room for all of it: cut the requested files to fit and drop older code. From now on
-                # an answer that changes nothing ends the message.
+                # No room for all of it: cut the requested files to fit and drop older code. From now on an
+                # answer that neither changes a file nor asks for another ends the message. A model that only
+                # asked is told what became of its request.
+                if not changed:
+                    prompt = after(report + [FULL])
+                    budget = room()
                 ranges = [entry for entry in wanted if entry[2]]
                 wanted = heads([entry[0] for entry in wanted if not entry[2]][::-1],
                                budget - chars(ranges)) + ranges

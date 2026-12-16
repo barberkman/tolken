@@ -1210,6 +1210,17 @@ class Rounds(InTempDir):
         self.assertTrue(any(prompt[1]["content"].startswith("--- m") and "--- m1.py" not in prompt[1]["content"]
                             for prompt in self.prompts))  # a prompt built afresh left out the first file changed
 
+    def test_a_model_whose_files_were_cut_to_fit_is_told_to_answer_from_them(self):
+        for i in range(1, 5):  # about 7,800 characters each: the four do not fit an 8,192-token window together
+            write(f"m{i}.py", "".join(f"def helper_{n}(x):\n    return x + {n}  # uses LIMIT_VALUE here, case {n}\n\n"
+                                      for n in range(110)))
+        for marker in ("", "\nCONTINUE"):
+            calls = self.run_main(["NEED: m1.py m2.py m3.py m4.py" + marker, "They add.", "never"])
+            self.assertEqual(len(calls), 2, marker)
+            self.assertRegex(self.sent[1], r"--- m4\.py \(lines 1-\d+ of 330\) ---")  # cut to its first lines
+            self.assertTrue(self.sent[1].endswith("What happened after your last answer:\n" + tolken.FULL
+                                                  + "\n\nzzz question"), marker)
+
     def test_markers_inside_an_edit_are_code(self):
         write("a.py", "for x in y:\n    pass\n")
         edit = self.EDIT.format("a.py", "    pass", "    continue\nDONE = 1")
@@ -1303,8 +1314,9 @@ class Rounds(InTempDir):
         write("a.py", "x\n")
         calls = self.run_main(["NEED: `missing.py`, a.py", "NEED: missing.py", "There is none."])
         self.assertEqual(len(calls), 3)
-        self.assertEqual(self.sent[2], "What happened after your last answer:\n"
-                                       "there is no file to show for: missing.py\n\nzzz question")
+        told = "What happened after your last answer:\nthere is no file to show for: missing.py\n\nzzz question"
+        self.assertEqual(self.sent[1], "--- a.py (lines 1-1 of 1) ---\nx\n\n" + told)  # with the file that is there
+        self.assertEqual(self.sent[2], told)
 
     READ = "<tool_call>\n<function={0}>\n<parameter=file>\n{1}\n</parameter>\n</function>\n</tool_call>"
 
@@ -1335,13 +1347,33 @@ class Rounds(InTempDir):
         self.assertEqual(len(calls), 2)
         self.assertEqual(self.sent[1], "What happened after your last answer:\n" + tolken.NO_TOOLS + "\n\nzzz question")
 
-    def test_the_call_that_fills_the_window_is_the_last(self):
+    def test_a_full_window_still_brings_the_other_files_the_model_asks_for(self):
         write("big.py", "\n".join(f"line{i}" for i in range(1, 1001)) + "\n")
         write("b.py", "x\n")
-        calls = self.run_main(["NEED: big.py", "NEED: b.py", "never"], n_ctx=3200)
-        self.assertEqual(len(calls), 2)
+        calls = self.run_main(["NEED: big.py", "NEED: b.py", "It is x.", "never"], n_ctx=3200)
+        self.assertEqual(len(calls), 3)  # the third answer asks for nothing and changes nothing
         self.assertIn("--- big.py (lines 1-", calls[1])
         self.assertNotIn("line1000", calls[1])
+        self.assertIn("--- b.py (lines 1-1 of 1) ---\nx", calls[2])
+
+    def test_with_a_full_window_the_model_reads_on_and_then_makes_its_changes(self):
+        for i in range(1, 5):  # about 7,800 characters each: the four do not fit an 8,192-token window together
+            write(f"m{i}.py", "".join(f"def helper_{n}(x):\n    return x + {n}  # uses LIMIT_VALUE here, case {n}\n\n"
+                                      for n in range(110)))
+        told = "What happened after your last answer:\n{0}" + tolken.FULL + "\n\nzzz question"
+        calls = self.run_main(["NEED: m1.py m2.py m3.py m4.py", "They add.\nNEED: m4.py:200-330 missing.py\nCONTINUE",
+                               "FILE: new.py\n<<<<<<< SEARCH\n=======\nfresh\n>>>>>>> REPLACE\nDONE\n", "never"],
+                              replies=["y"])
+        self.assertEqual(len(calls), 3)  # no reply was needed to go on
+        self.assertTrue(self.sent[1].endswith(told.format("")), self.sent[1][-600:])
+        self.assertIn("--- m4.py (lines 200-330 of 330) ---", self.sent[2])
+        self.assertTrue(self.sent[2].endswith(told.format("there is no file to show for: missing.py\n")),
+                        self.sent[2][-600:])
+        self.assertEqual(read_bytes("new.py"), b"fresh\n")
+
+    def test_asking_again_for_a_file_cut_to_fit_the_window_ends_the_message(self):
+        write("big.py", "\n".join(f"line{i}" for i in range(1, 1001)) + "\n")
+        self.assertEqual(len(self.run_main(["NEED: big.py", "NEED: big.py", "never"], n_ctx=3200)), 2)
 
     def test_the_next_call_continues_the_conversation(self):
         write("a.py", "body of a\n")
